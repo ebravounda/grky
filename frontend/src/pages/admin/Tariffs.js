@@ -211,7 +211,7 @@ export default function Tariffs() {
         <div className="rounded-md bg-muted/40 border border-border p-3 text-xs space-y-1 mb-4" data-testid={`tariff-metrics-${t.productId}`}>
           <div className="flex justify-between"><span className="text-muted-foreground">Venta base (sin IVA)</span><span className="font-500">{eur(m.saleBase)}</span></div>
           <div className="flex justify-between"><span className="text-muted-foreground">IVA 21%</span><span className="font-500">{eur(m.saleIva)}</span></div>
-          <div className="flex justify-between border-t border-border pt-1 mt-1"><span className="text-muted-foreground">Coste sin IVA (Tramo 1)</span><span className="font-500">{eur(m.costBase)}</span></div>
+          <div className="flex justify-between border-t border-border pt-1 mt-1"><span className="text-muted-foreground">Coste sin IVA {t.costSource === "likes" ? <span data-testid={`tariff-cost-likes-${t.productId}`} title={t.costSyncedAt ? `Sincronizado ${new Date(t.costSyncedAt).toLocaleString("es-ES")}` : ""} className="ml-1 rounded-full bg-emerald-100 text-emerald-700 px-1.5 py-0.5 text-[10px] font-bold">real Likes</span> : "(Tramo 1)"}</span><span className="font-500">{eur(m.costBase)}</span></div>
           <div className="flex justify-between"><span className="text-muted-foreground">Coste con IVA</span><span className="font-500 text-orange-600">{eur(m.costWithIva)}</span></div>
           <div className="flex justify-between border-t border-border pt-1 mt-1"><span className="text-muted-foreground">Ganancia</span><span className={`font-700 ${m.profit >= 0 ? "text-emerald-600" : "text-destructive"}`}>{eur(m.profit)} <span className="font-500">({m.marginPct.toFixed(0)}%)</span></span></div>
         </div>

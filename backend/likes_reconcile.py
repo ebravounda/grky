@@ -174,6 +174,10 @@ async def reconcile_customer(db, fiscal_id):
                     cdrs = await asyncio.to_thread(likes_client.get_line_cdrs, ln)
                     if isinstance(cdrs, list):
                         line_upd["cdrs"] = cdrs[:50]
+                if p.get("family") == "Fixed":
+                    cdrs = await asyncio.to_thread(likes_client.get_line_cdrs, ln)
+                    if isinstance(cdrs, list):
+                        line_upd["cdrs"] = cdrs[:300]
                 # envío de SIM/dispositivo: reflejar estado real en la línea (DELIVERED al activarse)
                 if ln in ship_info:
                     sh = "DELIVERED" if p.get("status") == "ACTIVE" else ship_info[ln]["status"]

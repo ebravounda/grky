@@ -168,8 +168,11 @@ def _line_usage(line: dict) -> dict:
         "dataGB": line.get("usedGB", 0),
         "usedGB": line.get("usedGB", 0),
         "totalGB": line.get("totalGB", 0),
-        "calls": [{"number": c.get("calledNumber"), "date": c.get("date"),
-                   "duration": c.get("duration", 0)} for c in voice],
+        "calls": [{"number": c.get("calledNumber"), "date": c.get("date"), "duration": c.get("duration", 0),
+                   "destination": c.get("destination"), "country": c.get("destinationCountry")} for c in voice],
+        "family": line.get("family"),
+        "gbCachedAt": line.get("gbCachedAt") or line.get("likesSyncedAt"),
+        "gbStale": bool(line.get("gbStale")),
     }
 
 
@@ -235,10 +238,10 @@ async def _refresh_line_live(line: dict) -> dict:
                     upd["esimData"] = {k: si.get(k) for k in
                                        ("icc", "pin", "puk", "smdpAddress", "activationCode",
                                         "qrUrl", "qrDownloadUrl") if si.get(k) is not None}
-            if line.get("family") == "Mobile":
+            if line.get("family") in ("Mobile", "Fixed"):
                 cdrs = await asyncio.to_thread(likes_client.get_line_cdrs, ln)
                 if isinstance(cdrs, list):
-                    upd["cdrs"] = cdrs[:50]
+                    upd["cdrs"] = cdrs[:300] if line.get("family") == "Fixed" else cdrs[:50]
     except Exception as e:  # noqa
         logger.warning("refresh line live %s: %s", ln, e)
     if upd:
@@ -2619,17 +2622,21 @@ async def sync_catalog_from_likes(request: Request):
         base = {"likesProductId": pid, "productName": p.get("productName"),
                 "family": p.get("family"), "type": p.get("type", "Main"),
                 "pvpr": p.get("price"), "imageUrl": p.get("imageUrl")}
+        # API 2.4.0: costPrice = cesión real a la marca (lo que paga a Likes, € sin impuestos)
+        real_cost = p.get("costPrice")
+        cost = real_cost if real_cost is not None else (p.get("price") or 0)
+        base.update({"costSource": "likes" if real_cost is not None else "pvpr", "costSyncedAt": now_iso()})
         if existing:
             # Conserva TODO lo editado (nombre, PVP, condiciones, publicación). Solo actualiza el coste
             # de cesión y el vínculo con Likes. NO tocar marketingText ni storefront ni productName.
-            base["costPrice"] = p.get("price") or 0
+            base["costPrice"] = cost
             base.pop("productName", None)
             await db.tariffs.update_one({"_id": existing["_id"]}, {"$set": base})
             updated += 1
         else:
             # Nueva tarifa: NO se publica automáticamente (el admin decide qué publicar)
             base.update({"productId": pid, "price": round((p.get("price") or 0) * 1.21, 2),
-                         "costPrice": p.get("price") or 0, "active": True,
+                         "costPrice": cost, "active": True,
                          "marketingText": p.get("marketingText", []),
                          "storefront": False, "popular": False, "created": now_iso()})
             await db.tariffs.insert_one(base)
@@ -5287,9 +5294,11 @@ async def _build_line_consumption(line, p_start, p_end):
     Devuelve (consumo_dict, coste_extra)."""
     ln = line.get("lineNumber")
     cdrs = []
-    if line.get("source") == "likes" and ln:
+    is_fixed = line.get("family") == "Fixed"
+    if line.get("source") == "likes" and ln and line.get("family") in ("Mobile", "Fixed"):
         try:
-            live = await asyncio.to_thread(likes_client.get_line_cdrs, ln)
+            ym = p_start.strftime("%Y-%m") if is_fixed else None
+            live = await asyncio.to_thread(likes_client.get_line_cdrs, ln, ym)
             if isinstance(live, list):
                 cdrs = live
         except Exception as e:  # noqa
@@ -5308,6 +5317,9 @@ async def _build_line_consumption(line, p_start, p_end):
     data_bytes = sum(float(c.get("bytes", 0) or 0) for c in cdrs if (c.get("type") or "").upper() == "DATA")
     data_cost = sum(float(c.get("price", 0) or 0) for c in cdrs if (c.get("type") or "").upper() == "DATA")
     extra = round(sum(float(c.get("price", 0) or 0) for c in cdrs), 2)
+    if is_fixed:
+        # Fijo: Likes da el importe SIN IVA que factura a la marca → se cobra al cliente con IVA
+        extra = round(extra * 1.21, 2)
     cons = {"lineNumber": ln, "productName": line.get("productName"),
             "cdrs": individual[:200], "dataBytes": data_bytes, "dataCost": round(data_cost, 2)}
     return cons, extra
@@ -5320,9 +5332,19 @@ async def _build_month_invoice(cust, active_lines, now, p_start, p_end, billed_p
     items, consumption = [], []
     for l in active_lines:
         pvp = round(float(await _contract_price(l.get("productId"), l.get("price") or 0)), 2)
+        family = l.get("family")
+        if family == "Fixed":
+            # Fijo de la fibra: su cuota va en la fibra; aquí solo se facturan sus llamadas (consumo extra)
+            cons, extra = await _build_line_consumption(l, p_start, p_end)
+            if cons.get("cdrs"):
+                consumption.append({**cons, "period": billed_period})
+            if extra > 0:
+                items.append({"description": "Consumo extra · llamadas del fijo", "detail": l.get("lineNumber") or "",
+                              "quantity": 1, "amount": extra})
+            if pvp <= 0:
+                continue
         if pvp <= 0:
             continue
-        family = l.get("family")
         is_tv = family == "TV"
         if is_tv:
             amount, kind = pvp, "full"   # la TV NO se prorratea
@@ -5336,7 +5358,7 @@ async def _build_month_invoice(cust, active_lines, now, p_start, p_end, billed_p
         items.append({"description": l.get("productName", "Cuota mensual"),
                       "detail": detail, "quantity": 1, "amount": amount})
         # detalle de consumo + fila de consumo extra (solo líneas móviles/con CDRs)
-        if family in ("Mobile", "Fibra", "Fiber") or l.get("cdrs"):
+        if family != "Fixed" and (family in ("Mobile", "Fibra", "Fiber") or l.get("cdrs")):
             cons, extra = await _build_line_consumption(l, p_start, p_end)
             consumption.append({**cons, "period": billed_period})
             items.append({"description": "Consumo extra", "detail": l.get("lineNumber") or "",

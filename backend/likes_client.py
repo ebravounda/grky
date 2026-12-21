@@ -270,18 +270,23 @@ def get_line_svas(line_number):
     return _live_get("/line/svas", {"lineNumber": line_number})
 
 
-def get_line_cdrs(line_number):
-    """Likes cachea los CDRs 12 h para integraciones: se pide cada línea como mucho una vez cada 12 h."""
-    hit = _cdrs_cache.get(line_number)
+def get_line_cdrs(line_number, year_month=None):
+    """Likes cachea los CDRs 12 h para integraciones: se pide cada línea como mucho una vez cada 12 h.
+    Fijo de fibra (type Fixed): llamadas del mes year_month (YYYY-MM; por defecto el mes en curso)."""
+    ck = f"{line_number}|{year_month or ''}"
+    hit = _cdrs_cache.get(ck)
     if hit and time.time() - hit[0] < CDRS_TTL:
         RATE_STATS["cacheHits"] += 1
         return hit[1]
-    live = _live_get("/line/cdrs", {"lineNumber": line_number})
+    params = {"lineNumber": line_number}
+    if year_month:
+        params["yearMonth"] = year_month
+    live = _live_get("/line/cdrs", params)
     if live is None:
         return hit[1] if hit else []
     if isinstance(live, dict):  # por si viene envuelto
         live = live.get("items") or live.get("cdrs") or []
-    _cdrs_cache[line_number] = (time.time(), live)
+    _cdrs_cache[ck] = (time.time(), live)
     return live
 
 

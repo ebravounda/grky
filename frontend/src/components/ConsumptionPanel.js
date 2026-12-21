@@ -22,9 +22,16 @@ const LineUsage = ({ l }) => {
         <span className="font-heading font-bold">{l.lineNumber}</span>
         <span className="text-xs text-muted-foreground">{l.productName}</span>
         {l.status && <span className="ml-auto text-[11px] uppercase font-semibold text-muted-foreground">{l.status}</span>}
+        {l.family !== "Fixed" && l.gbCachedAt && (
+          <span data-testid={`consumption-gb-date-${l.lineNumber}`} className={`w-full text-[11px] ${l.gbStale ? "text-amber-700" : "text-muted-foreground"}`}>
+            Dato de GB del {new Date(l.gbCachedAt).toLocaleString("es-ES", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}{l.gbStale ? " · último valor conocido (la red no respondió a tiempo)" : ""}
+          </span>
+        )}
       </div>
       <div className="grid sm:grid-cols-3 gap-4 items-center">
-        <div className="flex items-center gap-2"><Wifi size={16} className="text-primary shrink-0" /><UsageBar used={l.usedGB} total={l.totalGB} /></div>
+        {l.family === "Fixed"
+          ? <div className="text-xs font-semibold uppercase text-muted-foreground">Fijo de fibra · llamadas del mes</div>
+          : <div className="flex items-center gap-2"><Wifi size={16} className="text-primary shrink-0" /><UsageBar used={l.usedGB} total={l.totalGB} /></div>}
         <div className="flex items-center gap-2 text-sm"><Phone size={16} className="text-primary" /><b>{l.nationalMinutes}</b> min · {l.callsCount} llamadas</div>
         <div className="flex items-center gap-2 text-sm"><MessageSquare size={16} className="text-primary" /><b>{l.sms}</b> SMS</div>
       </div>
@@ -36,7 +43,7 @@ const LineUsage = ({ l }) => {
           {open && (
             <div className="mt-2 max-h-64 overflow-y-auto rounded-md border divide-y text-xs">
               {l.calls.map((c, i) => (
-                <div key={i} className="flex gap-3 px-3 py-1.5"><span className="w-36 text-muted-foreground">{c.date ? new Date(c.date).toLocaleString("es-ES") : "—"}</span><span className="flex-1">{c.number || "—"}</span><span className="font-mono">{fmtDur(c.duration)}</span></div>
+                <div key={i} className="flex gap-3 px-3 py-1.5"><span className="w-36 text-muted-foreground">{c.date ? new Date(c.date).toLocaleString("es-ES") : "—"}</span><span className="flex-1">{c.number || "—"}{c.destination && <span className="text-muted-foreground"> · {c.destination}</span>}</span><span className="font-mono">{fmtDur(c.duration)}</span></div>
               ))}
             </div>
           )}

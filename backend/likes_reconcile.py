@@ -133,7 +133,8 @@ async def reconcile_customer(db, fiscal_id):
                     gb = await asyncio.to_thread(likes_client.get_line_gb, ln)
                     if gb:
                         line_upd.update({"totalGB": gb.get("totalGB"), "usedGB": gb.get("usedGB"),
-                                         "leftGB": gb.get("leftGB"), "lastDailyGB": gb.get("lastDailyGB")})
+                                         "leftGB": gb.get("leftGB"), "lastDailyGB": gb.get("lastDailyGB"),
+                                         "gbCachedAt": gb.get("cachedAt"), "gbStale": bool(gb.get("stale"))})
                     cl = await asyncio.to_thread(likes_client.get_credit_limit, ln)
                     if cl and cl.get("creditLimit") is not None:
                         line_upd["creditLimit"] = cl.get("creditLimit")

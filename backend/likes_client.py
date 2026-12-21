@@ -10,6 +10,7 @@ import os
 import time
 import json
 import logging
+import threading
 import requests
 
 logger = logging.getLogger(__name__)
@@ -67,17 +68,75 @@ def get_token():
     return None
 
 
+# API 2.4.0: límite por marca de 20 consultas en vivo / 10 s en /line/gb, /line/cdrs y /line/svas.
+RATE_PATHS = {"/line/gb", "/line/cdrs", "/line/svas"}
+RATE_MAX, RATE_WINDOW = 16, 10.0          # margen de seguridad bajo el límite de Likes (20/10 s)
+_rate_lock = threading.Lock()
+_rate_hits = []
+_line_backoff = {}                         # (path, lineNumber) -> epoch hasta el que no se vuelve a pedir
+_cdrs_cache = {}                           # lineNumber -> (epoch, data): Likes sirve CDRs de caché 12 h
+CDRS_TTL = 12 * 3600
+RATE_STATS = {"throttled": 0, "http429": 0, "http503": 0, "cacheHits": 0}
+
+
+def _rate_wait():
+    while True:
+        with _rate_lock:
+            now = time.time()
+            while _rate_hits and now - _rate_hits[0] > RATE_WINDOW:
+                _rate_hits.pop(0)
+            if len(_rate_hits) < RATE_MAX:
+                _rate_hits.append(now)
+                return
+            wait = RATE_WINDOW - (now - _rate_hits[0]) + 0.05
+        RATE_STATS["throttled"] += 1
+        time.sleep(max(wait, 0.05))
+
+
+def _retry_after(r, default=10):
+    try:
+        v = r.headers.get("Retry-After")
+        if v:
+            return int(float(v))
+        return int((r.json() or {}).get("retryAfterSec") or default)
+    except Exception:  # noqa
+        return default
+
+
 def _live_get(path, params=None):
     token = get_token()
     if not token:
         return None
-    try:
-        r = requests.get(f"{LIKES_API_URL}{path}", params=params,
-                         headers={"Authorization": f"Bearer {token}"}, timeout=8)
+    key = (path, (params or {}).get("lineNumber"))
+    if path in RATE_PATHS and _line_backoff.get(key, 0) > time.time():
+        return None
+    for attempt in range(2):
+        if path in RATE_PATHS:
+            _rate_wait()
+        try:
+            r = requests.get(f"{LIKES_API_URL}{path}", params=params,
+                             headers={"Authorization": f"Bearer {token}"}, timeout=15)
+        except Exception as e:  # noqa
+            logger.warning("Likes live GET %s failed: %s", path, e)
+            return None
         if r.status_code == 200:
             return r.json()
-    except Exception as e:  # noqa
-        logger.warning("Likes live GET %s failed: %s", path, e)
+        if r.status_code == 429:
+            RATE_STATS["http429"] += 1
+            ra = _retry_after(r, 10)
+            if attempt == 0 and ra <= 20:
+                time.sleep(ra)
+                continue
+            _line_backoff[key] = time.time() + ra
+            logger.info("Likes 429 %s %s: reintento en %ss", path, key[1], ra)
+            return None
+        if r.status_code == 503:
+            RATE_STATS["http503"] += 1
+            _line_backoff[key] = time.time() + _retry_after(r, 600)
+            logger.info("Likes 503 %s %s (consumo no disponible temporalmente)", path, key[1])
+            return None
+        logger.warning("Likes GET %s -> HTTP %s: %s", path, r.status_code, r.text[:200])
+        return None
     return None
 
 
@@ -152,7 +211,42 @@ def get_customer_orders(fiscal_id):
     return live if live is not None else []
 
 
+def _normalize_sub_v2(sub):
+    """v2: products solo trae líneas; sus opcionales van en optionalProducts. Se aplanan los
+    opcionales (type=Optional) para mantener la forma de la v1 que usa el resto del CRM.
+    promotionProducts e historicalProducts se quedan anidados en la línea (NO son líneas)."""
+    flat = []
+    for p in sub.get("products") or []:
+        flat.append(p)
+        for o in p.get("optionalProducts") or []:
+            flat.append({**o, "type": o.get("type") or "Optional",
+                         "lineNumber": o.get("lineNumber") or p.get("lineNumber"),
+                         "parentLineNumber": p.get("lineNumber")})
+    return {**sub, "products": flat, "apiVersion": "v2"}
+
+
 def get_subscriptions(fiscal_id):
+    """GET /subscriptions-v2 paginado (limit 100 + nextToken). Si la v2 no responde, usa la v1 (obsoleta)."""
+    items, token, pages = [], None, 0
+    while pages < 50:
+        params = {"fiscalId": fiscal_id, "limit": 100}
+        if token:
+            params["nextToken"] = token
+        page = _live_get("/subscriptions-v2", params)
+        if page is None:
+            break
+        if isinstance(page, list):  # por si la API devolviera lista plana
+            items.extend(page)
+            token = None
+        else:
+            items.extend(page.get("items") or [])
+            token = page.get("nextToken")
+        pages += 1
+        if not token:
+            return [_normalize_sub_v2(s) for s in items]
+    if pages and not token:
+        return [_normalize_sub_v2(s) for s in items]
+    logger.warning("subscriptions-v2 no disponible para %s; uso /subscriptions (obsoleto)", fiscal_id)
     live = _live_get("/subscriptions", {"fiscalId": fiscal_id})
     return live if live is not None else []
 
@@ -164,6 +258,7 @@ def get_line_info(line_number):
 
 
 def get_line_gb(line_number):
+    """Respuesta 2.4.0: incluye fromCache, cachedAt y stale (dato de hasta 30 min)."""
     return _live_get("/line/gb", {"lineNumber": line_number})
 
 
@@ -176,8 +271,18 @@ def get_line_svas(line_number):
 
 
 def get_line_cdrs(line_number):
+    """Likes cachea los CDRs 12 h para integraciones: se pide cada línea como mucho una vez cada 12 h."""
+    hit = _cdrs_cache.get(line_number)
+    if hit and time.time() - hit[0] < CDRS_TTL:
+        RATE_STATS["cacheHits"] += 1
+        return hit[1]
     live = _live_get("/line/cdrs", {"lineNumber": line_number})
-    return live if live is not None else []
+    if live is None:
+        return hit[1] if hit else []
+    if isinstance(live, dict):  # por si viene envuelto
+        live = live.get("items") or live.get("cdrs") or []
+    _cdrs_cache[line_number] = (time.time(), live)
+    return live
 
 
 def get_portabilities():

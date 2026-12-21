@@ -7,6 +7,7 @@ from pymongo.errors import DuplicateKeyError
 import os
 import io
 import re
+from html import escape as html_escape
 from blog import create_blog_router
 import asyncio
 import logging
@@ -1021,13 +1022,141 @@ async def public_callback(body: CallbackBody):
     return {"ok": True, "id": str(res.inserted_id)}
 
 
+DEVICE_TTL = 6 * 3600
+
+
+def _group_devices(raw):
+    groups = {}
+    for p in raw or []:
+        if p.get("family") != "Device" or p.get("isIncludedProduct"):
+            continue
+        name = (p.get("productName") or "").strip()
+        if not name:
+            continue
+        g = groups.setdefault(name.lower(), {"name": name, "productIds": [], "imageUrl": None, "images": [],
+                                             "specs": [], "cashPrice": None, "monthlyPrice": None, "months": 0,
+                                             "outOfStock": True, "subfamily": p.get("subfamily")})
+        g["productIds"].append(str(p.get("productId")))
+        g["imageUrl"] = g["imageUrl"] or p.get("imageUrl")
+        for c in p.get("carouselUrls") or []:
+            if c.get("normal") and c["normal"] not in g["images"]:
+                g["images"].append(c["normal"])
+        if not g["specs"]:
+            g["specs"] = [{"title": m.get("title"), "value": m.get("value")} for m in (p.get("marketingText") or [])][:8]
+        price = p.get("price")
+        if price is not None:
+            pvp = round(float(price) * 1.21, 2)  # Likes da precios sin IVA
+            if p.get("isRecurringPrice"):
+                g["monthlyPrice"] = pvp if g["monthlyPrice"] is None else min(g["monthlyPrice"], pvp)
+                g["months"] = max(g["months"], int(p.get("minimumTerm") or 0))
+            else:
+                g["cashPrice"] = pvp if g["cashPrice"] is None else min(g["cashPrice"], pvp)
+        if not p.get("outOfStock"):
+            g["outOfStock"] = False
+    out = []
+    for g in groups.values():
+        g["id"] = re.sub(r"[^a-z0-9]+", "-", g["name"].lower()).strip("-")
+        out.append(g)
+    out.sort(key=lambda g: (g["outOfStock"], -(g["cashPrice"] or g["monthlyPrice"] or 0)))
+    return out
+
+
+async def _devices(force=False):
+    cache = await db.app_settings.find_one({"_id": "devices_cache"}) or {}
+    fresh = cache.get("at") and (datetime.now(timezone.utc) - datetime.fromisoformat(cache["at"])).total_seconds() < DEVICE_TTL
+    if force or not fresh:
+        raw = await asyncio.to_thread(likes_client.get_devices)
+        if raw is not None:
+            cache = {"items": _group_devices(raw), "at": now_iso()}
+            await db.app_settings.update_one({"_id": "devices_cache"}, {"$set": cache}, upsert=True)
+    return cache.get("items") or [], cache.get("at")
+
+
+@api.get("/public/devices")
+async def public_devices():
+    items, at = await _devices()
+    hidden = set((await db.app_settings.find_one({"_id": "config"}) or {}).get("devicesHidden") or [])
+    return {"items": [d for d in items if d["id"] not in hidden], "updatedAt": at}
+
+
+@api.post("/admin/devices/sync")
+async def admin_devices_sync(request: Request):
+    await require_admin(request)
+    items, at = await _devices(force=True)
+    return {"count": len(items), "updatedAt": at}
+
+
+class DeviceRequestBody(BaseModel):
+    deviceId: str
+    deviceName: str
+    payment: Optional[str] = "contado"
+    variant: Optional[str] = ""
+    name: str
+    surname: Optional[str] = ""
+    phone: str
+    email: str
+    dni: Optional[str] = ""
+    province: Optional[str] = ""
+    comment: Optional[str] = ""
+    privacyAccepted: bool = False
+
+
+@api.post("/public/device-request")
+async def public_device_request(body: DeviceRequestBody, request: Request):
+    """Solicitud de compra de un terminal desde goroky.com → CRM (Llamadas) + email a soporte."""
+    if not body.privacyAccepted:
+        raise HTTPException(status_code=400, detail="Debes aceptar la política de privacidad")
+    if not body.name.strip() or not re.match(r"^[6-9]\d{8}$", re.sub(r"\D", "", body.phone)) or not EMAIL_RX.match(body.email.strip()):
+        raise HTTPException(status_code=400, detail="Revisa nombre, teléfono (9 dígitos) y email")
+    ip = _client_ip(request)
+    since = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    if await db.callback_requests.count_documents({"ip": ip, "kind": "device", "createdAt": {"$gte": since}}) >= 5:
+        raise HTTPException(status_code=429, detail="Demasiadas solicitudes. Inténtalo más tarde o llámanos.")
+    items, _ = await _devices()
+    dev = next((d for d in items if d["id"] == body.deviceId), None)
+    price = ""
+    if dev:
+        price = " · ".join(filter(None, [f"{dev['cashPrice']:.2f} € contado" if dev.get("cashPrice") else "",
+                                         f"{dev['monthlyPrice']:.2f} €/mes" if dev.get("monthlyPrice") else ""]))
+    f = lambda v: (v or "").strip()[:300]  # noqa
+    doc = {"kind": "device", "productId": ",".join(dev["productIds"]) if dev else body.deviceId,
+           "productName": f"Móvil: {f(body.deviceName)}", "deviceName": f(body.deviceName), "payment": f(body.payment),
+           "variant": f(body.variant), "price": price, "name": f(body.name), "surname": f(body.surname),
+           "phone": re.sub(r"\D", "", body.phone), "email": f(body.email).lower(), "dni": f(body.dni).upper(),
+           "province": f(body.province), "comment": f(body.comment)[:1000], "status": "pending",
+           "ip": ip, "createdAt": now_iso()}
+    res = await db.callback_requests.insert_one(doc)
+    await log_event("callback", "info", f"Solicitud de compra · {doc['deviceName']} · {doc['name']} {doc['surname']} · {doc['phone']}")
+    rows = [("Equipo", doc["deviceName"]), ("Precio web", price or "—"), ("Forma de pago", doc["payment"]),
+            ("Color / capacidad", doc["variant"] or "—"), ("Nombre", f"{doc['name']} {doc['surname']}"),
+            ("Teléfono", doc["phone"]), ("Email", doc["email"]), ("DNI/NIE", doc["dni"] or "—"),
+            ("Provincia", doc["province"] or "—"), ("Comentario", doc["comment"] or "—")]
+    html = emailer.base_template("Nueva solicitud de compra de móvil", "<p>Ha llegado una solicitud de compra desde goroky.com:</p>"
+        "<table width='100%' style='font-size:14px;border-collapse:collapse'>" + "".join(
+            f"<tr><td style='padding:6px 8px;border-bottom:1px solid #eee;color:#6b7280;width:38%'>{k}</td>"
+            f"<td style='padding:6px 8px;border-bottom:1px solid #eee'><b>{html_escape(str(v))}</b></td></tr>" for k, v in rows)
+        + "</table><p style='font-size:12px;color:#6b7280'>También está guardada en el CRM → Llamadas.</p>")
+    to = (await db.app_settings.find_one({"_id": "config"}) or {}).get("deviceRequestEmail") or "soporte@goroky.com"
+    _spawn_bg(emailer.send_email(to, f"📱 Solicitud de compra: {doc['deviceName']} · {doc['name']} {doc['surname']}", html))
+    try:
+        cfg = await _get_whatsapp_cfg()
+        if cfg.get("admin_phone"):
+            _spawn_bg(send_whatsapp(cfg["admin_phone"], f"📱 Solicitud de compra de móvil\n{doc['deviceName']} ({doc['payment']})\n"
+                                    f"{doc['name']} {doc['surname']} · {doc['phone']}\n{doc['email']}", config=cfg))
+    except Exception:  # noqa
+        pass
+    return {"ok": True, "id": str(res.inserted_id)}
+
+
 @api.get("/admin/callbacks")
 async def admin_callbacks(request: Request):
     await require_admin(request)
     docs = await db.callback_requests.find().sort("createdAt", -1).to_list(2000)
     return [{"id": str(d["_id"]), "productId": d.get("productId"), "productName": d.get("productName"),
              "name": d.get("name"), "surname": d.get("surname"), "phone": d.get("phone"),
-             "status": d.get("status", "pending"), "createdAt": d.get("createdAt")} for d in docs]
+             "status": d.get("status", "pending"), "createdAt": d.get("createdAt"), "kind": d.get("kind"),
+             "email": d.get("email"), "dni": d.get("dni"), "province": d.get("province"), "payment": d.get("payment"),
+             "variant": d.get("variant"), "price": d.get("price"), "comment": d.get("comment")} for d in docs]
 
 
 @api.post("/admin/callbacks/{cid}/status")

@@ -219,7 +219,8 @@ def _normalize_sub_v2(sub):
     for p in sub.get("products") or []:
         flat.append(p)
         for o in p.get("optionalProducts") or []:
-            flat.append({**o, "type": o.get("type") or "Optional",
+            # siempre type=Optional: así el resto del CRM nunca lo confunde con una línea
+            flat.append({**o, "type": "Optional", "optionalType": o.get("type"),
                          "lineNumber": o.get("lineNumber") or p.get("lineNumber"),
                          "parentLineNumber": p.get("lineNumber")})
     return {**sub, "products": flat, "apiVersion": "v2"}
@@ -581,3 +582,9 @@ MOCK_RESOURCES = [
 def get_brand_resources():
     live = _live_get("/getBrandResources")
     return live if live is not None else MOCK_RESOURCES
+
+
+def get_devices():
+    """Terminales móviles del catálogo de la marca (GET /products/brand family=Device technology=Mobile)."""
+    live = _live_get("/products/brand", {"family": "Device", "technology": "Mobile"})
+    return live if isinstance(live, list) else None

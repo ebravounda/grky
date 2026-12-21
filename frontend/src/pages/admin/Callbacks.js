@@ -67,7 +67,16 @@ export default function Callbacks() {
                     <Phone size={14} /> {i.phone}
                   </a>
                 </td>
-                <td className="px-4 py-3">{i.productName || "—"}</td>
+                <td className="px-4 py-3">
+                  <p>{i.productName || "—"}</p>
+                  {i.kind === "device" && (
+                    <div className="text-xs text-muted-foreground mt-1 space-y-0.5" data-testid={`callback-device-${i.id}`}>
+                      <p>{i.email}{i.dni && ` · ${i.dni}`}{i.province && ` · ${i.province}`}</p>
+                      <p>Pago: {i.payment}{i.variant && ` · ${i.variant}`}{i.price && ` · ${i.price}`}</p>
+                      {i.comment && <p className="italic">“{i.comment}”</p>}
+                    </div>
+                  )}
+                </td>
                 <td className="px-4 py-3">
                   <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${i.status === "done" ? "bg-success/12 text-success" : "bg-warning/15 text-warning"}`}>
                     {i.status === "done" ? "Atendida" : "Pendiente"}

@@ -47,6 +47,7 @@ import ResubmitDocs from "@/pages/public/ResubmitDocs";
 import PayBill from "@/pages/public/PayBill";
 import LegalPage from "@/pages/public/LegalPage";
 import OpenFacturaPage from "@/pages/public/OpenFacturaPage";
+import DevicesPage from "@/pages/public/DevicesPage";
 import VozLeadsPage from "@/pages/public/VozLeadsPage";
 import Consumption from "@/pages/admin/Consumption";
 import Blog from "@/pages/public/Blog";
@@ -106,6 +107,7 @@ function App() {
           <Route path="/login" element={<Login />} />
           <Route path="/openfactura" element={<OpenFacturaPage />} />
           <Route path="/vozleads" element={<VozLeadsPage />} />
+          <Route path="/moviles" element={<DevicesPage />} />
           <Route path="/blog" element={<Blog />} />
           <Route path="/blog/:slug" element={<BlogArticle />} />
           <Route path="/payment/:result" element={<PaymentResult />} />
